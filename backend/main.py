@@ -124,3 +124,92 @@ def quien_soy(usuario: dict = Depends(usuario_actual)):
 @app.get("/solo-profesionales")
 def prueba_rol(usuario: dict = Depends(exigir_rol("profesional"))):
     return {"mensaje": "Entraste como profesional", "usuario": usuario}
+
+class PerfilEntrada(BaseModel):
+    zona: str = Field(min_length=2, max_length=50)
+    descripcion: str | None = Field(default=None, max_length=500)
+    telefono: str | None = Field(default=None, max_length=20)
+    rubros: list[int] = Field(min_length=1)
+
+
+def guardar_rubros(cursor, perfil_id: int, rubros: list[int]):
+    ids = list(set(rubros))
+    marcadores = ",".join("?" * len(ids))
+    cursor.execute(f"SELECT COUNT(*) FROM rubros WHERE id IN ({marcadores})", ids)
+    if cursor.fetchone()[0] != len(ids):
+        raise HTTPException(status_code=400, detail="Alguno de los rubros no existe")
+
+    cursor.execute("DELETE FROM profesional_rubro WHERE profesional_id = ?", perfil_id)
+    for rubro_id in ids:
+        cursor.execute(
+            "INSERT INTO profesional_rubro (profesional_id, rubro_id) VALUES (?, ?)",
+            perfil_id, rubro_id,
+        )
+
+
+@app.post("/mi-perfil", status_code=201)
+def crear_perfil(datos: PerfilEntrada, usuario: dict = Depends(exigir_rol("profesional"))):
+    with obtener_conexion() as conexion:
+        cursor = conexion.cursor()
+        cursor.execute("SELECT 1 FROM perfiles_profesionales WHERE usuario_id = ?", usuario["id"])
+        if cursor.fetchone():
+            raise HTTPException(status_code=409, detail="Ya tenés un perfil creado")
+
+        cursor.execute(
+            """INSERT INTO perfiles_profesionales (usuario_id, descripcion, zona, telefono)
+               OUTPUT INSERTED.id
+               VALUES (?, ?, ?, ?)""",
+            usuario["id"], datos.descripcion, datos.zona, datos.telefono,
+        )
+        perfil_id = cursor.fetchone()[0]
+        guardar_rubros(cursor, perfil_id, datos.rubros)
+        conexion.commit()
+    return {"id": perfil_id}
+
+
+@app.get("/mi-perfil")
+def ver_perfil(usuario: dict = Depends(exigir_rol("profesional"))):
+    with obtener_conexion() as conexion:
+        cursor = conexion.cursor()
+        cursor.execute(
+            "SELECT id, zona, descripcion, telefono FROM perfiles_profesionales WHERE usuario_id = ?",
+            usuario["id"],
+        )
+        perfil = cursor.fetchone()
+        if perfil is None:
+            raise HTTPException(status_code=404, detail="Todavía no creaste tu perfil")
+
+        cursor.execute(
+            """SELECT r.id, r.nombre
+               FROM profesional_rubro pr
+               JOIN rubros r ON r.id = pr.rubro_id
+               WHERE pr.profesional_id = ?""",
+            perfil.id,
+        )
+        rubros = [{"id": f.id, "nombre": f.nombre} for f in cursor.fetchall()]
+
+    return {
+        "id": perfil.id,
+        "zona": perfil.zona,
+        "descripcion": perfil.descripcion,
+        "telefono": perfil.telefono,
+        "rubros": rubros,
+    }
+
+
+@app.put("/mi-perfil")
+def editar_perfil(datos: PerfilEntrada, usuario: dict = Depends(exigir_rol("profesional"))):
+    with obtener_conexion() as conexion:
+        cursor = conexion.cursor()
+        cursor.execute("SELECT id FROM perfiles_profesionales WHERE usuario_id = ?", usuario["id"])
+        perfil = cursor.fetchone()
+        if perfil is None:
+            raise HTTPException(status_code=404, detail="Todavía no creaste tu perfil")
+
+        cursor.execute(
+            "UPDATE perfiles_profesionales SET descripcion = ?, zona = ?, telefono = ? WHERE id = ?",
+            datos.descripcion, datos.zona, datos.telefono, perfil.id,
+        )
+        guardar_rubros(cursor, perfil.id, datos.rubros)
+        conexion.commit()
+    return {"mensaje": "Perfil actualizado"}
